@@ -3,16 +3,10 @@ import { withNexusAuth } from '@/lib/nexus/auth';
 import { supabaseAdmin } from '@/lib/supabase/admin';
 import { NexusErrors } from '@/lib/nexus/errors';
 import { toNexusUser } from '@/lib/nexus/mappers';
+import { getEmailVerifiedMap } from '@/lib/nexus/emailVerified';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * GET /api/support/v1/users/{id}
- * "Basic user profile: name, email, plan, signup date, last active, account
- * status" (spec section 3). Deliberately never selects password hashes,
- * Stripe customer/payment details, or anything beyond what's listed in the
- * User shape (spec section 4 / section 7 "least access").
- */
 export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
   return withNexusAuth(req, 'users:read', async () => {
     const { data: profile, error } = await supabaseAdmin
@@ -27,7 +21,7 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     }
     if (!profile) return NexusErrors.notFound('User not found.');
 
-    const [{ data: lastActivity }, { data: txn }] = await Promise.all([
+    const [{ data: lastActivity }, { data: txn }, emailVerifiedMap] = await Promise.all([
       supabaseAdmin
         .from('user_activities')
         .select('created_at')
@@ -36,12 +30,14 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
         .limit(1)
         .maybeSingle(),
       supabaseAdmin.from('transactions').select('id').eq('user_id', profile.id).limit(1).maybeSingle(),
+      getEmailVerifiedMap([profile.id]),
     ]);
 
     return NextResponse.json(
       toNexusUser(profile, {
         lastActiveAt: lastActivity?.created_at ?? null,
         hasPurchased: Boolean(txn),
+        emailVerified: emailVerifiedMap.get(profile.id) ?? false,
       })
     );
   });
