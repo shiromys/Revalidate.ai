@@ -3,16 +3,11 @@ import { withNexusAuth } from '@/lib/nexus/auth';
 import { supabaseAdmin } from '@/lib/supabase/admin';
 import { NexusErrors } from '@/lib/nexus/errors';
 import { toNexusUser } from '@/lib/nexus/mappers';
+import { getEmailVerifiedMap } from '@/lib/nexus/emailVerified';
 import { decodeCursor, encodeCursor, parseLimit } from '@/lib/nexus/pagination';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * GET /api/support/v1/users?q=...
- * "Find a user by email or q" (spec section 3). `email` is accepted as an
- * alias for an exact match; `q` does a partial (ilike) match on email,
- * since name isn't collected at signup in this app.
- */
 export async function GET(req: NextRequest) {
   return withNexusAuth(req, 'users:read', async () => {
     const { searchParams } = new URL(req.url);
@@ -40,13 +35,14 @@ export async function GET(req: NextRequest) {
     const rows = profiles ?? [];
     const userIds = rows.map((p) => p.id);
 
-    const [{ data: activities }, { data: txns }] = await Promise.all([
+    const [{ data: activities }, { data: txns }, emailVerifiedMap] = await Promise.all([
       userIds.length
         ? supabaseAdmin.from('user_activities').select('user_id, created_at').in('user_id', userIds).order('created_at', { ascending: false })
         : Promise.resolve({ data: [] as { user_id: string; created_at: string }[] }),
       userIds.length
         ? supabaseAdmin.from('transactions').select('user_id').in('user_id', userIds)
         : Promise.resolve({ data: [] as { user_id: string }[] }),
+      getEmailVerifiedMap(userIds),
     ]);
 
     const lastActiveByUser = new Map<string, string>();
@@ -59,6 +55,7 @@ export async function GET(req: NextRequest) {
       toNexusUser(row, {
         lastActiveAt: lastActiveByUser.get(row.id) ?? null,
         hasPurchased: purchasedUserIds.has(row.id),
+        emailVerified: emailVerifiedMap.get(row.id) ?? false,
       })
     );
     const nextCursor = rows.length === limit ? encodeCursor(rows[rows.length - 1].created_at) : undefined;
