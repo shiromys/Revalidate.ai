@@ -78,7 +78,7 @@ type ProfileRow = {
   created_at: string;
 };
 
-function getAppUrl(): string {
+export function getAppUrl(): string {
   return (process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_SITE_URL || 'https://www.revalidate.ai').replace(/\/$/, '');
 }
 
@@ -280,6 +280,108 @@ export function toNexusActivityEvent(row: ActivityRow): NexusActivityEvent {
     // anyway, so there's nothing to add even as a future enhancement.
     device: null,
     country: null,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Sections (spec v4, section 9). App-specific per-user data, in one of the
+// spec's four standard layouts. This app offers two: a "summary" of wallet
+// credits / free-tier usage, and a "table" of recent bulk verification jobs
+// (the `jobs` table — see app/api/jobs/route.ts, which creates these rows,
+// and app/api/bulk-download/route.ts, which reads them back). Both are
+// read-only account data, never the uploaded CSV contents or verification
+// results themselves (spec section 9: "Never include resumes, documents,
+// uploaded files or message bodies").
+// ----------------------------------------------------------------------------
+
+export interface NexusSummarySection {
+  id: string;
+  title: string;
+  layout: 'summary';
+  admin_url: string;
+  items: { label: string; value: string }[];
+}
+
+export interface NexusTableSection {
+  id: string;
+  title: string;
+  layout: 'table';
+  admin_url: string;
+  columns: { key: string; label: string }[];
+  rows: Record<string, string>[];
+}
+
+export type NexusSection = NexusSummarySection | NexusTableSection;
+
+type JobRow = {
+  id: string;
+  file_name: string | null;
+  status: string | null;
+  email_count: number | null;
+  created_at: string;
+};
+
+export function toUsageCreditsSection(profile: ProfileRow): NexusSummarySection {
+  const freeRemaining = Math.max(0, 100 - (profile.monthly_basic_used ?? 0));
+  return {
+    id: 'usage_credits',
+    title: 'Usage & Credits',
+    layout: 'summary',
+    admin_url: `${getAppUrl()}/admin/users?search=${encodeURIComponent(profile.email)}`,
+    items: [
+      { label: 'Wallet credits', value: String(profile.wallet_credits ?? 0) },
+      { label: 'Free verifications used this month', value: `${profile.monthly_basic_used ?? 0} / 100` },
+      { label: 'Free verifications remaining this month', value: String(freeRemaining) },
+    ],
+  };
+}
+
+/**
+ * Maps this app's own job-status strings (app/api/jobs/route.ts: 'PENDING'
+ * on creation, presumably 'PROCESSING', 'COMPLETED', 'FAILED' as the worker
+ * updates it) onto the spec's row-colour enum. Per spec section 9, this
+ * `status` key is row metadata that sets colour — separate from whatever
+ * human-readable text a row's declared columns display — so it's set
+ * alongside the columns' data, not displayed as one of them.
+ */
+function jobRowStatus(status: string | null): 'ok' | 'warning' | 'error' | 'info' {
+  const s = (status ?? '').toUpperCase();
+  if (s === 'COMPLETED') return 'ok';
+  if (s === 'FAILED') return 'error';
+  if (s === 'PENDING' || s === 'PROCESSING') return 'info';
+  return 'info';
+}
+
+/** Human-readable text for the displayed "Status" column, distinct from the colour enum above. */
+function jobStatusLabel(status: string | null): string {
+  const s = (status ?? '').toUpperCase();
+  if (s === 'COMPLETED') return 'Completed';
+  if (s === 'FAILED') return 'Failed';
+  if (s === 'PROCESSING') return 'Processing';
+  if (s === 'PENDING') return 'Pending';
+  return status ?? 'Unknown';
+}
+
+export function toRecentJobsSection(jobs: JobRow[], userEmail: string): NexusTableSection {
+  return {
+    id: 'recent_jobs',
+    title: 'Recent Verification Jobs',
+    layout: 'table',
+    admin_url: `${getAppUrl()}/admin/users?search=${encodeURIComponent(userEmail)}`,
+    columns: [
+      { key: 'file_name', label: 'File' },
+      { key: 'email_count', label: 'Emails' },
+      { key: 'status_label', label: 'Status' },
+      { key: 'started_at', label: 'Started' },
+    ],
+    rows: jobs.map((j) => ({
+      file_name: j.file_name ?? 'Untitled upload',
+      email_count: String(j.email_count ?? 0),
+      status_label: jobStatusLabel(j.status),
+      started_at: j.created_at,
+      // Row-colour metadata (spec section 9), not one of the displayed columns above.
+      status: jobRowStatus(j.status),
+    })),
   };
 }
 
