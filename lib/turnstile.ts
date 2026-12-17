@@ -28,7 +28,20 @@ export async function verifyTurnstileToken(
     })
 
     const data = await res.json()
-    return data?.success === true
+
+    if (data?.success !== true) {
+      // Cloudflare returns an `error-codes` array explaining exactly why a
+      // token was rejected (e.g. "invalid-input-secret" = the secret key
+      // doesn't belong to the site key that issued the token,
+      // "timeout-or-duplicate" = token already used/expired,
+      // "invalid-input-response" = malformed/garbled token). Logging this
+      // is what makes a failed verification diagnosable from Railway logs
+      // instead of a guess.
+      console.error('🚨 TURNSTILE VERIFY FAILED:', JSON.stringify(data))
+      return false
+    }
+
+    return true
   } catch (err) {
     console.error('🚨 TURNSTILE VERIFY ERROR:', err)
     return false
