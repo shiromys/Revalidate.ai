@@ -20,13 +20,21 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     }
     if (!profile) return NexusErrors.notFound('User not found.');
 
-    const { data: txn } = await supabaseAdmin
+    const { data: transactions, error: txnError } = await supabaseAdmin
       .from('transactions')
-      .select('id')
+      .select('id, amount_usd, credits_added, stripe_session_id, created_at')
       .eq('user_id', profile.id)
-      .limit(1)
-      .maybeSingle();
+      .order('created_at', { ascending: false });
 
-    return NextResponse.json(toNexusBillingSummary(profile, { hasPurchased: Boolean(txn) }));
+    if (txnError) {
+      console.error('🚨 Nexus GET /users/:id/billing transactions error:', txnError.message);
+      return NexusErrors.serverError();
+    }
+
+    const rows = transactions ?? [];
+
+    return NextResponse.json(
+      toNexusBillingSummary(profile, { hasPurchased: rows.length > 0, transactions: rows })
+    );
   });
 }

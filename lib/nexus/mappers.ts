@@ -40,6 +40,14 @@ export interface NexusUser {
   last_active_at: string | null;
   admin_url: string;
   email_verified: boolean;
+  // account_type (spec v4.2 addendum): "guest" or "registered". Revalidate.ai
+  // has no guest-checkout path — app/api/checkout-session/route.ts requires
+  // a logged-in Supabase session before any purchase, and the Stripe webhook
+  // (app/api/webhook/route.ts) requires a userId tied to an existing
+  // `profiles` row — so every account here is, and always will be,
+  // "registered". Hardcoded rather than derived, since there's nothing to
+  // derive it from.
+  account_type: 'registered';
 }
 
 // Row shapes as read from Supabase — kept loose (unknown-ish) because
@@ -142,6 +150,7 @@ export function toNexusUser(
     // 20261208_nexus_email_verified.sql) — not a column on `profiles`, so
     // every caller must look it up and pass it in explicitly.
     email_verified: opts.emailVerified,
+    account_type: 'registered',
   };
 }
 
@@ -158,6 +167,22 @@ export function toNexusUser(
 // event from.
 // ----------------------------------------------------------------------------
 
+// Billing summary "items" (spec v4.1 addendum, section 3). Revalidate.ai
+// sells one thing — wallet credit packs, one-time, never expiring — so
+// every item here is type 'credit_pack', always 'active' (fulfilled, and
+// credits don't expire or lapse), with no plan/course/addon distinction to
+// make.
+export interface NexusBillingItem {
+  name: string;
+  type: 'plan' | 'course' | 'addon' | 'credit_pack' | 'other';
+  status: 'active' | 'expired' | 'refunded' | 'pending' | 'past_due';
+  price: string;
+  currency: string;
+  period: 'monthly' | 'yearly' | 'one_time';
+  purchased_at: string;
+  expires_at: string | null;
+}
+
 export interface NexusBillingSummary {
   user_id: string;
   plan: string;
@@ -169,6 +194,10 @@ export interface NexusBillingSummary {
   currency: string;
   payment_method_type: 'card' | 'bank_transfer' | 'wallet' | 'other' | 'none';
   billing_admin_url: string;
+  // New in spec v4.1 addendum, section 3 — optional, additive.
+  items: NexusBillingItem[];
+  last_payment_at: string | null;
+  total_paid: string;
 }
 
 export interface NexusBillingEvent {
@@ -187,6 +216,15 @@ export interface NexusBillingEvent {
   invoice_number: string | null;
   description: string;
   failure_reason: string | null;
+  // New in spec v4.1 addendum, section 4 — optional, additive.
+  item_name: string | null;
+  item_type: 'plan' | 'course' | 'addon' | 'credit_pack' | 'other' | null;
+  payment_method_type: 'card' | 'bank_transfer' | 'wallet' | 'other' | null;
+  document_number: string | null;
+  receipt_status: 'sent' | 'not_sent' | 'failed' | 'not_applicable';
+  receipt_sent_at: string | null;
+  invoice_sent_at: string | null;
+  sent_to: string | null;
 }
 
 type TransactionRow = {
@@ -199,8 +237,34 @@ type TransactionRow = {
 
 export function toNexusBillingSummary(
   profile: ProfileRow,
-  opts: { hasPurchased: boolean }
+  opts: { hasPurchased: boolean; transactions: TransactionRow[] }
 ): NexusBillingSummary {
+  const { transactions } = opts;
+
+  // transactions is expected newest-first (billing route queries
+  // `.order('created_at', { ascending: false })`), so the first row is the
+  // most recent payment.
+  const lastPaymentAt = transactions.length > 0 ? transactions[0].created_at : null;
+  const totalPaid = transactions
+    .reduce((sum, t) => sum + (t.amount_usd ?? 0), 0)
+    .toFixed(2);
+
+  const items: NexusBillingItem[] = transactions.map((t) => {
+    const credits = t.credits_added ?? 0;
+    return {
+      name: `${credits} credit${credits === 1 ? '' : 's'}`,
+      type: 'credit_pack',
+      // Credits are paid up front and never expire or lapse in this app —
+      // every recorded purchase stays "active" indefinitely.
+      status: 'active',
+      price: (t.amount_usd ?? 0).toFixed(2),
+      currency: 'USD',
+      period: 'one_time',
+      purchased_at: t.created_at,
+      expires_at: null,
+    };
+  });
+
   return {
     user_id: profile.id,
     plan: derivePlanLabel(opts.hasPurchased),
@@ -216,6 +280,9 @@ export function toNexusBillingSummary(
     currency: 'USD',
     payment_method_type: opts.hasPurchased ? 'card' : 'none',
     billing_admin_url: `${getAppUrl()}/admin/users?search=${encodeURIComponent(profile.email)}`,
+    items,
+    last_payment_at: lastPaymentAt,
+    total_paid: totalPaid,
   };
 }
 
@@ -400,5 +467,69 @@ export function toNexusBillingEvent(row: TransactionRow): NexusBillingEvent {
     invoice_number: null,
     description: `${credits} credit${credits === 1 ? '' : 's'} purchased`,
     failure_reason: null,
+    // item_name / item_type (spec v4.1 addendum, section 4): this app only
+    // ever sells credit packs, so these are always the same shape as the
+    // billing-summary items above.
+    item_name: `${credits} credit${credits === 1 ? '' : 's'}`,
+    item_type: 'credit_pack',
+    // app/actions/stripe.ts hardcodes `payment_method_types: ['card']` on
+    // every Checkout Session this app creates — never bank transfer or
+    // anything else.
+    payment_method_type: 'card',
+    // Same reasoning as invoice_number above — no separate receipt number
+    // exists anywhere in this app's data.
+    document_number: null,
+    // Stripe Checkout can email its own receipt, but this app never reads
+    // that back or records whether it actually sent — there is nothing in
+    // the codebase to check (no receipt_email / invoice tracking anywhere
+    // in app/api/webhook or app/actions/stripe.ts). 'not_applicable' is the
+    // honest value here, not a guess of 'sent'.
+    receipt_status: 'not_applicable',
+    receipt_sent_at: null,
+    invoice_sent_at: null,
+    sent_to: null,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Failed payments. Backed by the `payment_failures` table (migration
+// 20261216_nexus_payment_failures.sql), populated by the new
+// `payment_intent.payment_failed` branch in app/api/webhook/route.ts — a
+// separate table from `transactions`, which stays "successful purchases
+// only" so the wallet-crediting logic that depends on it is untouched.
+// ----------------------------------------------------------------------------
+
+type PaymentFailureRow = {
+  id: string;
+  amount_usd: number | null;
+  credits_requested: number | null;
+  failure_reason: string | null;
+  created_at: string;
+};
+
+export function toNexusFailedBillingEvent(row: PaymentFailureRow): NexusBillingEvent {
+  const credits = row.credits_requested ?? null;
+  return {
+    id: row.id,
+    type: 'payment_failed',
+    occurred_at: row.created_at,
+    amount: (row.amount_usd ?? 0).toFixed(2),
+    currency: 'USD',
+    status: 'failed',
+    invoice_number: null,
+    description: credits
+      ? `Attempted purchase of ${credits} credit${credits === 1 ? '' : 's'} failed`
+      : 'Payment attempt failed',
+    failure_reason: row.failure_reason ?? 'Unknown error',
+    item_name: credits ? `${credits} credit${credits === 1 ? '' : 's'}` : null,
+    item_type: credits ? 'credit_pack' : null,
+    // app/actions/stripe.ts only ever offers 'card' as a payment method.
+    payment_method_type: 'card',
+    document_number: null,
+    // Nothing is ever sent for a failed payment.
+    receipt_status: 'not_applicable',
+    receipt_sent_at: null,
+    invoice_sent_at: null,
+    sent_to: null,
   };
 }
