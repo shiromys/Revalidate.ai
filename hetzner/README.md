@@ -41,23 +41,32 @@ Names only, in `.env.example`.
 
 ## Rebuilding the server from this folder
 
-To be completed after S-3. The items below were not verified on the server:
-
-- The exact `pm2 start` commands. Confirm with `pm2 describe <name>` for each process.
-- Whether PM2 restarts the processes after a reboot (`pm2 startup`, `pm2 save`).
-- The value of `REVALIDATE_BACKEND_URL` in Railway. `app/api/verify-single/route.ts` falls back to port 3000, and a comment in `lib/config.ts` mentions port 4000.
-
-What is known:
+Process settings below come from `pm2 describe` on 21 Dec 2026. All five run in fork mode with
+working directory `/root/revalidate-worker`. PM2 is registered with systemd (`pm2-root` is enabled), so
+the processes come back after a reboot once `pm2 save` has been run.
 
 ```bash
 cd /root/revalidate-worker
 npm ci
-# create .env.local from .env.example, then start each process under PM2
+# create .env and .env.local from .env.example (values come from the owner, never from Git)
+
+pm2 start api.js            --name api-server
+pm2 start worker.js         --name email-worker
+pm2 start proof-worker.cjs  --name greylist-tester
+pm2 start "npx tsx watch src/index.ts" --name sync-worker
+pm2 save
+pm2 startup                 # only on a new server; run the command it prints
 ```
 
-Proposed deploy steps (not in use yet): clone this repository on the server, copy `hetzner/` over
-`/root/revalidate-worker` without `.env*` and `node_modules`, run `npm ci`, then
-`pm2 restart <name>` for the changed process only. A private repository needs a read-only deploy key.
+`revalidate-email-worker` is a second copy of `worker.js` (`pm2 start worker.js --name revalidate-email-worker`).
+It is listed for completeness. Whether it should run at all is decided in ticket S-7, so do not add it to a new server.
+
+Not verified:
+
+- The value of `REVALIDATE_BACKEND_URL` in Railway. `app/api/verify-single/route.ts` falls back to port 3000, and a comment in `lib/config.ts` mentions port 4000.
+
+Deploying a change: copy the changed file from `hetzner/` over `/root/revalidate-worker` (never `.env*` or `node_modules`),
+run `npm ci` only if `package.json` changed, then `pm2 restart <name>` for the affected process only.
 
 ## Change log
 
