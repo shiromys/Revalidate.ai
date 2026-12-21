@@ -1,0 +1,14 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Secrets: every env file variant, including editor copies. Only .env.example is allowed.
+.env
+.env.*
+!.env.example
+
+# Editor and manual backup leftovers found on the server
+*.save
+*.bak
+*.bak-*
+*.backup
