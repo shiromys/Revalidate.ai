@@ -24,7 +24,7 @@ dnsResolver.setServers(DNS_SERVERS);
 
 const CONFIG = {
   BATCH_SIZE: parseInt(process.env.BULK_PROCESSING_BATCH_SIZE || '5'),
-  BACKEND_URL: process.env.REVALIDATE_BACKEND_URL || 'http://5.78.65.28:3000',
+  BACKEND_URL: process.env.REVALIDATE_BACKEND_URL || '',
   BACKEND_TIMEOUT: parseInt(process.env.BACKEND_TIMEOUT || '45000'),
   LOG_RESPONSES: process.env.LOG_BACKEND_RESPONSES === 'true',
   CRON_SECRET: process.env.CRON_SECRET,
@@ -145,7 +145,10 @@ async function processEmail(
     try {
       const response = await fetch(`${CONFIG.BACKEND_URL}/api/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.VERIFY_API_TOKEN ? { 'X-Verify-Token': process.env.VERIFY_API_TOKEN } : {}),
+        },
         body: JSON.stringify({ email: normalizedEmail }),
         signal: AbortSignal.timeout(CONFIG.BACKEND_TIMEOUT),
       });

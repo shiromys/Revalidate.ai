@@ -113,7 +113,7 @@ const CONFIG = {
  
   FREE_TIER_LIMIT: parseInt(process.env.FREE_TIER_LIMIT || '100'),
  
-  BACKEND_URL: process.env.REVALIDATE_BACKEND_URL || 'http://5.78.65.28:3000',
+  BACKEND_URL: process.env.REVALIDATE_BACKEND_URL || '',
  
   BACKEND_TIMEOUT: parseInt(process.env.BACKEND_TIMEOUT || '45000'),
  
@@ -569,7 +569,10 @@ export async function POST(request: Request) {
  
           method: 'POST',
  
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(process.env.VERIFY_API_TOKEN ? { 'X-Verify-Token': process.env.VERIFY_API_TOKEN } : {}),
+          },
  
           body: JSON.stringify({ email: normalizedEmail }),
  
