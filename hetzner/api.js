@@ -8,6 +8,21 @@ const app = express();
 app.use(express.json());
 app.use(cors());
 
+// S-3: shared-secret check for /api/verify. The caller must send the X-Verify-Token header.
+// If VERIFY_API_TOKEN is not set on the server, every request is refused (fail closed).
+const crypto = require('crypto');
+function requireVerifyToken(req, res, next) {
+    const expected = process.env.VERIFY_API_TOKEN;
+    if (!expected) {
+        console.error('VERIFY_API_TOKEN is not set: refusing request');
+        return res.status(503).json({ error: 'Service not configured' });
+    }
+    const given = Buffer.from(req.get('X-Verify-Token') || '');
+    const wanted = Buffer.from(expected);
+    if (given.length === wanted.length && crypto.timingSafeEqual(given, wanted)) return next();
+    return res.status(401).json({ error: 'Unauthorized' });
+}
+
 // Complete greylist code set — the live version only checked 451/452 and
 // missed 450/421, which meant some temp-fails were reported as permanent
 // "Undeliverable" instead of being recognized as greylisting.
@@ -123,7 +138,7 @@ app.get('/', (req, res) => {
     res.status(200).json({ status: 'online', message: 'Revalidate.ai Worker is running!' });
 });
 
-app.post('/api/verify', async (req, res) => {
+app.post('/api/verify', requireVerifyToken, async (req, res) => {
     const { email } = req.body;
 
     if (!email || !email.includes('@')) {

@@ -38,6 +38,7 @@ Names only, in `.env.example`.
 
 - `worker.js`, `proof-worker.cjs` and `src/index.ts` read `.env.local`.
 - `api.js`, `debug-push.js` and `queue-worker.js` read `.env`.
+- `api.js` also needs `VERIFY_API_TOKEN` in `.env`. The same value is set as `VERIFY_API_TOKEN` in the Railway app (staging and production).
 
 ## Rebuilding the server from this folder
 
@@ -74,6 +75,7 @@ run `npm ci` only if `package.json` changed, then `pm2 restart <name>` for the a
 |---|---|---|
 | 18 Dec 2026 | `src/index.ts`: loop sleep changed from 10000 ms to 300000 ms. Only `sync-worker` was restarted. | S-1 |
 | 18 Dec 2026 | `proof-worker.cjs`: `MOCK_GREYLIST_TEST` changed from `true` to `false`. Only `greylist-tester` was restarted. This was not in the ticket list. The owner approved it. | none |
+| 21 Dec 2026 | `api.js`: `POST /api/verify` now requires the `X-Verify-Token` header to equal `VERIFY_API_TOKEN` in `.env` (401 without it, 503 if the variable is not set). Only `api-server` was restarted. | S-3 |
 
 ## Known issues (recorded here, not fixed by S-2)
 
