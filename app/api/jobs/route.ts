@@ -1,6 +1,7 @@
 import { Redis } from '@upstash/redis';
 import { NextResponse, NextRequest } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { requireUser, requireJobOwner } from '@/lib/auth-guards';
 
 // Aggressive Cache-Busting Configs
 export const dynamic = 'force-dynamic';
@@ -23,10 +24,14 @@ const supabase = createClient(
 // =======================================================================
 export async function POST(req: Request) {
   try {
+    // S-5: logged-in users only; the job is created for the session user, not a userId from the body.
+    const { user, response: authResponse } = await requireUser();
+    if (authResponse) return authResponse;
+
     const body = await req.json();
-    
-    if (!body || !body.userId) {
-      return NextResponse.json({ error: "Missing userId" }, { status: 400 });
+
+    if (!body) {
+      return NextResponse.json({ error: "Missing request body" }, { status: 400 });
     }
 
     const jobId = crypto.randomUUID(); 
@@ -36,7 +41,7 @@ export async function POST(req: Request) {
       .insert([
         { 
           id: jobId, 
-          user_id: body.userId, 
+          user_id: user.id, 
           file_name: body.fileName || 'manual_upload.pdf',
           status: 'PENDING', 
           email_count: 0,
@@ -51,7 +56,7 @@ export async function POST(req: Request) {
     
     await redis.lpush('tasks', JSON.stringify({ 
       jobId: jobId, 
-      user: body.userId 
+      user: user.id 
     }));
 
     return NextResponse.json({ success: true, jobId });
@@ -73,6 +78,12 @@ export async function GET(req: NextRequest) {
     if (!jobId) {
       return NextResponse.json({ error: 'Missing jobId' }, { status: 400 });
     }
+
+    // S-5: must be logged in and own this job.
+    const { user, response: authResponse } = await requireUser();
+    if (authResponse) return authResponse;
+    const notOwner = await requireJobOwner(jobId, user.id);
+    if (notOwner) return notOwner;
 
     // 1. Get Completed Count directly from Upstash — a single LLEN against the
     // list /api/cron/process-bulk actually appends to (results:{jobId}).
