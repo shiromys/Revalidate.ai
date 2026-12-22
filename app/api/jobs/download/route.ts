@@ -10,7 +10,7 @@ const redis = new Redis({
 });
 
 // Explicit structure matching the data format saved by the email background worker
-// (see processEmail()'s return shape in app/api/cron/process-bulk/route.ts)
+// (the Hetzner bulk worker writes results:{jobId}; see the Hetzner README)
 interface ValidationResult {
   email?: string;
   address?: string;

@@ -86,7 +86,7 @@ export async function GET(req: NextRequest) {
     if (notOwner) return notOwner;
 
     // 1. Get Completed Count directly from Upstash — a single LLEN against the
-    // list /api/cron/process-bulk actually appends to (results:{jobId}).
+    // list the Hetzner bulk worker appends to (results:{jobId}).
     const completedCount = await redis.llen(`results:${jobId}`);
 
     // 2. Get Pending Count from the O(1) counter set at enqueue time
