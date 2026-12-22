@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
+import { requireAdmin } from '@/lib/auth-guards';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL as string,
@@ -7,6 +8,10 @@ const supabase = createClient(
 );
 
 export async function GET() {
+  // S-5: admins only.
+  const { response: authResponse } = await requireAdmin();
+  if (authResponse) return authResponse;
+
   try {
     // 1. Fetch Total Accounts
     const { count: totalAccounts } = await supabase
