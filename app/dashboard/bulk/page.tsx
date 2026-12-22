@@ -162,8 +162,13 @@ export default function BulkUploadPage() {
   };
 
   useEffect(() => {
-    let interval: NodeJS.Timeout;
-    const POLL_INTERVAL_MS = 4000;
+    // S-6: poll every 4 s while the job is making progress, and back off
+    // (8 s, 16 s, up to 30 s) when several reads in a row show no change.
+    // Polling never stops early because of a stall; the 20-minute cutoff
+    // below is still the only hard stop.
+    const BASE_INTERVAL_MS = 4000;
+    const MAX_INTERVAL_MS = 30000;
+    const IDENTICAL_READS_BEFORE_BACKOFF = 3;
     // Safety cutoff: even with the Redis fix, a tab left open on a job that
     // genuinely never resolves (e.g. the SMTP backend is down) shouldn't poll
     // forever. This is what actually stops a forgotten open tab, independent
@@ -171,16 +176,31 @@ export default function BulkUploadPage() {
     const MAX_POLL_DURATION_MS = 20 * 60 * 1000; // 20 minutes
     const startedAt = Date.now();
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    let delay = BASE_INTERVAL_MS;
+    let lastCompleted: number | undefined;
+    let identicalReads = 0;
+
+    const schedule = () => {
+      if (stopped) return;
+      timer = setTimeout(poll, delay);
+    };
+
     const poll = async () => {
+      if (timer) clearTimeout(timer);
+      if (stopped) return;
+
       // Never poll while the tab is backgrounded — this was the single
       // biggest contributor to runaway Redis command usage: a bulk-upload
       // tab left open (and forgotten) in the background kept firing this
-      // request every few seconds indefinitely.
+      // request every few seconds indefinitely. Polling resumes from the
+      // visibilitychange listener below.
       if (document.hidden) return;
 
       if (Date.now() - startedAt > MAX_POLL_DURATION_MS) {
         console.warn(`Polling stopped for job ${activeJobId} after ${MAX_POLL_DURATION_MS / 60000} minutes without completion.`);
-        clearInterval(interval);
+        stopped = true;
         return;
       }
 
@@ -194,6 +214,18 @@ export default function BulkUploadPage() {
           setApiCompleted(data.completed);
         }
 
+        // Track progress to decide how fast to poll next.
+        if (data.completed !== undefined && data.completed !== lastCompleted) {
+          lastCompleted = data.completed;
+          identicalReads = 0;
+          delay = BASE_INTERVAL_MS;
+        } else {
+          identicalReads += 1;
+          if (identicalReads >= IDENTICAL_READS_BEFORE_BACKOFF) {
+            delay = Math.min(delay * 2, MAX_INTERVAL_MS);
+          }
+        }
+
         if (data.status?.toLowerCase() === 'completed' || data.progress === 100) {
           setJobStatus('COMPLETED');
         } else if (data.status) {
@@ -201,17 +233,24 @@ export default function BulkUploadPage() {
         }
       } catch (error) {
         console.error("Polling error", error);
+        identicalReads += 1;
+        if (identicalReads >= IDENTICAL_READS_BEFORE_BACKOFF) {
+          delay = Math.min(delay * 2, MAX_INTERVAL_MS);
+        }
       }
+
+      schedule();
     };
 
     if (activeJobId && jobStatus !== 'COMPLETED') {
-      interval = setInterval(poll, POLL_INTERVAL_MS);
+      schedule();
       // Catch up immediately when the tab becomes visible again instead of
-      // waiting up to POLL_INTERVAL_MS for the next tick.
+      // waiting for the next scheduled poll.
       document.addEventListener('visibilitychange', poll);
     }
     return () => {
-      clearInterval(interval);
+      stopped = true;
+      if (timer) clearTimeout(timer);
       document.removeEventListener('visibilitychange', poll);
     };
   }, [activeJobId, jobStatus]);
