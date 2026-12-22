@@ -1,9 +1,9 @@
 # Hetzner services
 
 Code that runs on the Hetzner server `Revalidate.ai-Ubuntu`, in `/root/revalidate-worker`.
-Brought into Git by ticket S-2. Snapshot taken 18 Dec 2026. No secrets are stored here.
+Brought into Git by ticket S-2. Snapshot taken 18 Dec 2026, bulk worker replaced by ticket S-7 on 22 Dec 2026. No secrets are stored here.
 
-This is a snapshot of the code as deployed. It has not been cleaned up. The known problems are
+This is the code as deployed. It has not been fully cleaned up. The known problems are
 listed below and belong to other tickets.
 
 ## Processes
@@ -13,36 +13,56 @@ All processes run under PM2. Names and ids are from `pm2 list` on 18 Dec 2026.
 | PM2 name (id) | Script | What it does |
 |---|---|---|
 | `api-server` (10) | `api.js` | Express API. `POST /api/verify` does the single-email SMTP check, with catch-all and accept-all-gateway detection. Called by `app/api/verify-single` through `REVALIDATE_BACKEND_URL`. |
-| `email-worker` (13) | `worker.js` | Bulk worker. Pops the Redis list `tasks`. Checks syntax and MX only. |
-| `revalidate-email-worker` (9) | `worker.js` | A second instance of the same file. See known issue 6. |
-| `greylist-tester` (8) | `proof-worker.cjs` | Bulk worker. Pops `tasks`. Does a real SMTP check with greylist retries (1s, 3s, 9s). |
+| `email-worker` (13) | `worker.js` | **The only bulk worker** (ticket S-7). See "The bulk flow" below. |
 | `sync-worker` (14) | `src/index.ts` (run with `tsx watch`) | Reads the last 10 COMPLETED jobs from Supabase and their Redis results. Stores nothing: the insert is bypassed. Loop interval is 5 minutes (ticket S-1). |
+
+Retired by S-7 on 22 Dec 2026 (stopped in PM2, not running):
+
+- `revalidate-email-worker` (9): a second copy of the old `worker.js`.
+- `greylist-tester` (8): ran `proof-worker.cjs`. Its SMTP and greylist logic is now inside `worker.js`.
 
 Files that are not PM2 processes:
 
-- `queue-worker.js`: a third queue consumer. Not running. Uses different Redis key names and a different Supabase env var name.
+- `proof-worker.cjs`: the old bulk worker with the SMTP check. No longer used. Kept for now so the old setup can be started again if needed. Remove in a later clean-up.
+- `queue-worker.js`: a queue consumer that was never running. Uses different Redis key names and a different Supabase env var name.
 - `debug-push.js`: pushes one test task into `tasks`. Run by hand only.
 - `src/check-schema.ts`: one-off debug script. It writes a test row to a `finder_results` table. Run by hand only.
 - `src/validator.ts`: not imported by anything. It is separate from `worker/smtp-validator.ts` in the main app repo, which it does not use.
 
-## How data flows
+## The bulk flow
 
-1. The web app (`app/api/jobs/bulk`) inserts a row in Supabase `jobs`, pushes one task per email onto Redis `tasks`, and sets `job:{id}:pending` to the email count.
-2. A bulk worker pops a task, validates the email, pushes the result to `results:{id}`, and updates `jobs` in Supabase.
-3. The browser polls `/api/jobs/status`, which compares the length of `results:{id}` with `job:{id}:pending`.
-4. The results expire from Redis after 24 hours.
+There is one bulk path. The web app does not process emails itself (the unused `/api/cron/process-bulk` route and `worker/index.ts` were removed from the app by S-7).
+
+1. The web app (`app/api/jobs/bulk`) inserts a row in Supabase `jobs`, pushes one task per email onto the Redis list `tasks`, and sets `job:{id}:pending` to the email count. Each task is `{ jobId, email, mode }`. `mode` is `basic` or `advanced` (the "Full Deep AI" option).
+2. `worker.js` pops tasks. It checks up to 3 emails at the same time. When the queue is empty it looks again every 3 seconds.
+3. Each email is checked according to its own `mode`:
+
+| Check | Basic | Full Deep AI (`advanced`) |
+|---|---|---|
+| 1. Email format | yes | yes |
+| 2. Mail server (MX records) | yes | yes |
+| 3. Temporary email (disposable domain list) | yes | yes |
+| 4. Personal vs shared inbox (role prefix list) | yes | yes |
+| 5. SMTP mailbox check, retried after 1 s, 3 s and 9 s when the server answers 421, 450 or 451 | no | yes |
+
+   Checks 3 and 4 use the same lists as `app/api/verify-single/route.ts`. A missing or unknown `mode` is treated as `advanced`, so a check is never skipped by accident.
+4. The result is pushed to `results:{id}`. Statuses: `Deliverable`, `Undeliverable`, `Risky (Temporary Email)` and `Unknown` (reason `Greylisted - retry later`, used when the server is still greylisting after the retries). A shared inbox only sets `not_role_based` to false and does not change the status, the same as the single check.
+5. `worker.js` counts finished emails in `job:{id}:processed`. It writes to Supabase `jobs` only every 50 emails (`progress_percentage`) and once at the end (`status` COMPLETED, 100), so a 100-email job makes 2 writes. It reads the job total from `job:{id}:pending`, and from `jobs.email_count` if that key has expired.
+6. The browser polls `/api/jobs/status`, which compares the length of `results:{id}` with `job:{id}:pending`. It does not read the progress written to `jobs`.
+7. The results expire from Redis 24 hours after the job finishes.
 
 ## Environment variables
 
 Names only, in `.env.example`.
 
-- `worker.js`, `proof-worker.cjs` and `src/index.ts` read `.env.local`.
+- `worker.js` and `src/index.ts` read `.env.local`.
 - `api.js`, `debug-push.js` and `queue-worker.js` read `.env`.
 - `api.js` also needs `VERIFY_API_TOKEN` in `.env`. The same value is set as `VERIFY_API_TOKEN` in the Railway app (staging and production).
+- `worker.js` also reads `DISPOSABLE_DOMAINS` and `ROLE_EMAIL_PREFIXES` if they are set (comma-separated). They are not set today, so the built-in lists are used, the same as the single check in the app. If you set them for one, set them for both.
 
 ## Rebuilding the server from this folder
 
-Process settings below come from `pm2 describe` on 21 Dec 2026. All five run in fork mode with
+Process settings below come from `pm2 describe` on 21 Dec 2026. All run in fork mode with
 working directory `/root/revalidate-worker`. PM2 is registered with systemd (`pm2-root` is enabled), so
 the processes come back after a reboot once `pm2 save` has been run.
 
@@ -53,14 +73,12 @@ npm ci
 
 pm2 start api.js            --name api-server
 pm2 start worker.js         --name email-worker
-pm2 start proof-worker.cjs  --name greylist-tester
 pm2 start "npx tsx watch src/index.ts" --name sync-worker
 pm2 save
 pm2 startup                 # only on a new server; run the command it prints
 ```
 
-`revalidate-email-worker` is a second copy of `worker.js` (`pm2 start worker.js --name revalidate-email-worker`).
-It is listed for completeness. Whether it should run at all is decided in ticket S-7, so do not add it to a new server.
+Do not start `revalidate-email-worker` or `greylist-tester` on a new server. Two bulk workers on one queue would give different check depths in one job.
 
 Not verified:
 
@@ -68,6 +86,7 @@ Not verified:
 
 Deploying a change: copy the changed file from `hetzner/` over `/root/revalidate-worker` (never `.env*` or `node_modules`),
 run `npm ci` only if `package.json` changed, then `pm2 restart <name>` for the affected process only.
+Restart `email-worker` when no bulk job is running. Emails that are being checked at that moment are lost, and their job would never finish.
 
 ## Change log
 
@@ -76,14 +95,15 @@ run `npm ci` only if `package.json` changed, then `pm2 restart <name>` for the a
 | 18 Dec 2026 | `src/index.ts`: loop sleep changed from 10000 ms to 300000 ms. Only `sync-worker` was restarted. | S-1 |
 | 18 Dec 2026 | `proof-worker.cjs`: `MOCK_GREYLIST_TEST` changed from `true` to `false`. Only `greylist-tester` was restarted. This was not in the ticket list. The owner approved it. | none |
 | 21 Dec 2026 | `api.js`: `POST /api/verify` now requires the `X-Verify-Token` header to equal `VERIFY_API_TOKEN` in `.env` (401 without it, 503 if the variable is not set). Only `api-server` was restarted. | S-3 |
+| 22 Dec 2026 | `worker.js` replaced by one worker that follows the job mode (basic or advanced), does the temporary-email and shared-inbox checks, writes the job status once per job, and marks greylisted addresses `Unknown`. `revalidate-email-worker` and `greylist-tester` stopped. The owner approved the extra mode and check handling. | S-7 |
 
-## Known issues (recorded here, not fixed by S-2)
+## Known issues
 
-1. **Three bulk consumers share one queue** (`worker.js` twice and `proof-worker.cjs`). Which one handles an email is random, so the depth of the check varies within one job. Ticket S-7.
-2. **Wrong Redis key for the job total.** The app writes `job:{id}:pending`. The workers read `job:{id}:total`, which nothing creates. The total falls back to 1, so every email marks the job COMPLETED and writes to Supabase. Ticket S-7.
-3. **The bulk workers never check disposable domains or role addresses.** `not_disposable` and `not_role_based` are hardcoded to `true`.
-4. **The `mode` field (basic or advanced) is ignored** by every bulk worker.
-5. **Idle polling uses Upstash commands.** `proof-worker.cjs` polls every 3 seconds and `worker.js` every 10 seconds. The free quota is 500,000 commands a month, and it was exhausted once before 18 Dec 2026.
-6. **`revalidate-email-worker` probably runs an older copy of `worker.js`.** It has been up since 20 July, and its error message format differs from the current file. Restarting it would load the file on disk.
-7. **`sync-worker` runs in development mode** (`tsx watch`). The `start` script (`node dist/index.js`) is not used, and `"type": "commonjs"` does not match the ESM-style `src/index.ts`.
-8. **`queue-worker.js`** reads `SUPABASE_URL`, which is not set elsewhere, and uses `progress:{id}` instead of the other workers' keys.
+Fixed by S-7 (22 Dec 2026): three bulk consumers sharing one queue, the wrong Redis key for the job total (one Supabase write per email), the hard-coded `not_disposable` and `not_role_based`, the ignored `mode` field, and the older copy running as `revalidate-email-worker`.
+
+Still open:
+
+1. **Idle polling uses Upstash commands.** `worker.js` looks at the queue every 3 seconds when it is empty, about 29,000 commands a day. The free quota is 500,000 commands a month, and it was exhausted once before 18 Dec 2026. This is now one poller instead of three.
+2. **`sync-worker` runs in development mode** (`tsx watch`). The `start` script (`node dist/index.js`) is not used, and `"type": "commonjs"` does not match the ESM-style `src/index.ts`.
+3. **`queue-worker.js`** reads `SUPABASE_URL`, which is not set elsewhere, and uses `progress:{id}` instead of the other workers' keys. It is not running.
+4. **Not changed by S-7, carried over from the old SMTP worker.** A connection failure or timeout to the mail server is reported as `Undeliverable`. The second MX host is never tried, because every SMTP result returns from the first host. The bulk worker has no catch-all detection (the single check has).
