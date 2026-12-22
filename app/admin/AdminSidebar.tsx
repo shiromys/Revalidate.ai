@@ -10,9 +10,14 @@ export default function AdminSidebar({ email }: { email: string }) {
     // Default unread tickets to 0 so no badge shows initially
     const [unreadTickets, setUnreadTickets] = useState<number>(0);
 
-    // Fetch actual unread tickets count on mount and poll every 10 seconds
+    // Fetch actual unread tickets count on mount and poll every 60 seconds,
+    // only while the browser tab is visible (S-6: fewer requests).
     useEffect(() => {
+        const POLL_INTERVAL_MS = 60000;
+
         const fetchUnreadTickets = async () => {
+            // Never poll while the tab is in the background.
+            if (document.hidden) return;
             try {
                 const res = await fetch('/api/admin/tickets/unread-count', { cache: 'no-store' });
                 if (res.ok) {
@@ -25,9 +30,14 @@ export default function AdminSidebar({ email }: { email: string }) {
         };
 
         fetchUnreadTickets(); // Initial check
-        const interval = setInterval(fetchUnreadTickets, 10000); // Poll live every 10 seconds
+        const interval = setInterval(fetchUnreadTickets, POLL_INTERVAL_MS);
+        // Refresh straight away when the tab becomes visible again.
+        document.addEventListener('visibilitychange', fetchUnreadTickets);
 
-        return () => clearInterval(interval);
+        return () => {
+            clearInterval(interval);
+            document.removeEventListener('visibilitychange', fetchUnreadTickets);
+        };
     }, []);
 
     const navLinks = [
