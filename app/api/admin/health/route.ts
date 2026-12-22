@@ -1,10 +1,15 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
+import { requireAdmin } from '@/lib/auth-guards';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
+  // S-5: admins only.
+  const { response: authResponse } = await requireAdmin();
+  if (authResponse) return authResponse;
+
   const healthResults = {
     supabase: {
       status: 'DOWN' as 'OPERATIONAL' | 'DEGRADED' | 'DOWN',

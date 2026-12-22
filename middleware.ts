@@ -26,9 +26,10 @@ export async function middleware(request: NextRequest) {
   const isDashboardRoute = pathname.startsWith('/dashboard')
   const isAdminRoute = pathname.startsWith('/admin')
   const isAuthRoute = pathname.startsWith('/auth')
+  const isAdminApiRoute = pathname.startsWith('/api/admin')
 
   // --- 2. FAST PATH: SKIP SUPABASE NETWORK CALL IF ROUTE IS NOT AUTH/PROTECTED ---
-  if (!isDashboardRoute && !isAdminRoute && !isAuthRoute) {
+  if (!isDashboardRoute && !isAdminRoute && !isAuthRoute && !isAdminApiRoute) {
     return response
   }
 
@@ -69,6 +70,12 @@ export async function middleware(request: NextRequest) {
   
   // Define fallback app URL for canonical redirects
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_SITE_URL || 'https://www.revalidate.ai';
+
+  // S-5: admin APIs answer 401 (not a redirect) when nobody is logged in. The route itself
+  // still checks the admins table.
+  if (isAdminApiRoute && !user) {
+    return NextResponse.json({ error: 'Unauthorized. Please log in.' }, { status: 401 })
+  }
 
   // 1. PROTECTION LOGIC: Redirect unauthenticated users away from dashboard/admin
   if ((isDashboardRoute || isAdminRoute) && !user) {
