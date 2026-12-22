@@ -1,5 +1,6 @@
 import { Redis } from '@upstash/redis';
 import { NextResponse, NextRequest } from 'next/server';
+import { requireUser, requireJobOwner } from '@/lib/auth-guards';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,6 +38,12 @@ export async function GET(req: NextRequest) {
     if (!jobId) {
       return new NextResponse('Missing jobId', { status: 400 });
     }
+
+    // S-5: must be logged in and own this job.
+    const { user, response: authResponse } = await requireUser();
+    if (authResponse) return authResponse;
+    const notOwner = await requireJobOwner(jobId, user.id);
+    if (notOwner) return notOwner;
 
     // 1. GATING GUARD: Verify if the job is still actively running in Upstash Tasks list
     // Each queued task is a JSON string like {"jobId":"...","email":"...","mode":"..."},

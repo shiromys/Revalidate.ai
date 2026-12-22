@@ -2,6 +2,7 @@ import { Redis } from '@upstash/redis';
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 import WS from 'ws'; 
+import { requireUser } from '@/lib/auth-guards';
 
 if (typeof globalThis.WebSocket === 'undefined') {
   Object.assign(globalThis, { WebSocket: WS });
@@ -19,10 +20,16 @@ const supabase = createClient(
 
 export async function POST(req: Request) {
   try {
-    const { userId, emails, mode, fileName } = await req.json();
+    // S-5: only a logged-in user may create a job, and it is always created for THAT user.
+    // Any userId sent in the request body is ignored.
+    const { user, response: authResponse } = await requireUser();
+    if (authResponse) return authResponse;
+    const userId = user.id;
+
+    const { emails, mode, fileName } = await req.json();
     const jobId = crypto.randomUUID();
 
-    if (!userId || !emails || !Array.isArray(emails)) {
+    if (!emails || !Array.isArray(emails)) {
       return NextResponse.json({ error: "Missing required properties" }, { status: 400 });
     }
 
