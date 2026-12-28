@@ -2,6 +2,7 @@
 
 import * as React from 'react'
 import { createClient } from '@/lib/supabase/client'
+import { SERVICE_UNAVAILABLE_MESSAGE, isServiceUnavailable, logAuthError } from '@/lib/supabase/auth-errors'
 import Link from 'next/link'
 import { ArrowLeft, ShieldCheck } from 'lucide-react'
 
@@ -29,14 +30,25 @@ export default function VerifyOTPPage() {
     setLoading(true)
     setError('')
 
-    const { error: authError } = await supabase.auth.verifyOtp({
-      email,
-      token: otp.trim(),
-      type: 'recovery',
-    })
+    let authError: unknown = null
+    try {
+      const result = await supabase.auth.verifyOtp({
+        email,
+        token: otp.trim(),
+        type: 'recovery',
+      })
+      authError = result.error
+    } catch (err) {
+      authError = err
+    }
 
     if (authError) {
-      setError(authError.message)
+      logAuthError('OTP VERIFY ERROR', authError)
+      if (isServiceUnavailable(authError)) {
+        setError(SERVICE_UNAVAILABLE_MESSAGE)
+      } else {
+        setError((authError as { message?: string }).message || 'Invalid or expired code.')
+      }
       setLoading(false)
     } else {
       // Hard redirect to bypass middleware and the broken router

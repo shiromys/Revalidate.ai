@@ -1,5 +1,49 @@
 import { createServerClient, type CookieOptions } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
+import type { User } from '@supabase/supabase-js'
+import {
+  VERIFIED_USER_ID_HEADER,
+  VERIFIED_USER_EMAIL_HEADER,
+  isServiceUnavailable,
+  logAuthError,
+} from '@/lib/supabase/auth-errors'
+
+// S-8: how long the middleware waits for Supabase before giving up.
+const AUTH_CHECK_TIMEOUT_MS = 5000
+
+/**
+ * S-8: getUser() with a time limit. "unavailable" means Supabase did not answer in time or
+ * answered with a network / 5xx error. That is different from "nobody is logged in".
+ */
+async function getUserWithTimeout(
+  supabase: ReturnType<typeof createServerClient>
+): Promise<{ user: User | null; unavailable: boolean }> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), AUTH_CHECK_TIMEOUT_MS)
+  })
+
+  try {
+    const result = await Promise.race([supabase.auth.getUser(), timeout])
+
+    if (result === 'timeout') {
+      console.error(`🚨 MIDDLEWARE: Supabase getUser() did not answer within ${AUTH_CHECK_TIMEOUT_MS} ms`)
+      return { user: null, unavailable: true }
+    }
+
+    if (result.error && isServiceUnavailable(result.error)) {
+      logAuthError('MIDDLEWARE getUser ERROR', result.error)
+      return { user: null, unavailable: true }
+    }
+
+    return { user: result.data?.user ?? null, unavailable: false }
+  } catch (error) {
+    logAuthError('MIDDLEWARE getUser THREW', error)
+    return { user: null, unavailable: true }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 export async function middleware(request: NextRequest) {
   const pathname = request.nextUrl.pathname
@@ -13,9 +57,15 @@ export async function middleware(request: NextRequest) {
     return response
   }
 
+  // S-8: copy of the request headers with the two internal "verified user" headers removed, so a
+  // visitor can never send them. Only this middleware sets them, after getUser() has succeeded.
+  const requestHeaders = new Headers(request.headers)
+  requestHeaders.delete(VERIFIED_USER_ID_HEADER)
+  requestHeaders.delete(VERIFIED_USER_EMAIL_HEADER)
+
   let response = NextResponse.next({
     request: {
-      headers: request.headers,
+      headers: requestHeaders,
     },
   })
 
@@ -45,7 +95,7 @@ export async function middleware(request: NextRequest) {
           request.cookies.set({ name, value, ...options })
           response = NextResponse.next({
             request: {
-              headers: request.headers,
+              headers: requestHeaders,
             },
           })
           response.headers.set('Content-Security-Policy', cspHeader)
@@ -55,7 +105,7 @@ export async function middleware(request: NextRequest) {
           request.cookies.set({ name, value: '', ...options })
           response = NextResponse.next({
             request: {
-              headers: request.headers,
+              headers: requestHeaders,
             },
           })
           response.headers.set('Content-Security-Policy', cspHeader)
@@ -65,11 +115,27 @@ export async function middleware(request: NextRequest) {
     }
   )
 
-  // Only run session verification for protected or auth routes
-  const { data: { user } } = await supabase.auth.getUser()
+  // Only run session verification for protected or auth routes (S-8: with a time limit)
+  const { user, unavailable } = await getUserWithTimeout(supabase)
   
   // Define fallback app URL for canonical redirects
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_SITE_URL || 'https://www.revalidate.ai';
+
+  // S-8: Supabase did not answer in time (or had a server problem). This is not the same as
+  // "logged out", so do not send people to the login page.
+  if (unavailable) {
+    if (isAdminApiRoute) {
+      return NextResponse.json({ error: 'Service temporarily unavailable. Please try again.' }, { status: 503 })
+    }
+    if (isDashboardRoute || isAdminRoute) {
+      const busyUrl = request.nextUrl.clone()
+      busyUrl.pathname = '/service-busy'
+      busyUrl.search = ''
+      return NextResponse.redirect(busyUrl)
+    }
+    // /auth pages: let the page load as usual so the login form can show the real message.
+    return response
+  }
 
   // S-5: admin APIs answer 401 (not a redirect) when nobody is logged in. The route itself
   // still checks the admins table.
@@ -88,6 +154,21 @@ export async function middleware(request: NextRequest) {
 
   if (isAuthRoute && user && !isResetFlow && !isSignout) {
     return NextResponse.redirect(new URL('/dashboard', appUrl))
+  }
+
+  // S-8: hand the verified user to the dashboard layout so it does not ask Supabase again.
+  if (isDashboardRoute && user) {
+    requestHeaders.set(VERIFIED_USER_ID_HEADER, user.id)
+    requestHeaders.set(VERIFIED_USER_EMAIL_HEADER, encodeURIComponent(user.email ?? ''))
+    const withUser = NextResponse.next({
+      request: {
+        headers: requestHeaders,
+      },
+    })
+    // keep any refreshed session cookies that were set while getUser() ran
+    response.cookies.getAll().forEach((cookie) => withUser.cookies.set(cookie))
+    withUser.headers.set('Content-Security-Policy', cspHeader)
+    response = withUser
   }
 
   return response
