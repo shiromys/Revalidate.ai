@@ -23,23 +23,35 @@ interface RawTxRecord {
   credits_added?: number | null;
   created_at?: string | null;
   email_id?: string | null;
-  email?: string | null;
-  user_email?: string | null;
 }
+
+// Shape returned by the database function public.admin_revenue_summary()
+interface RevenueSummary {
+  today_revenue: number | string | null;
+  today_count: number | string | null;
+  seven_revenue: number | string | null;
+  seven_count: number | string | null;
+  all_revenue: number | string | null;
+  all_count: number | string | null;
+  custom_revenue: number | string | null;
+  custom_count: number | string | null;
+}
+
+// S-11: the table shows the newest rows only; the totals above it cover everything.
+const TRANSACTION_ROWS_LIMIT = 200;
+
+const DATE_PARAM = /^\d{4}-\d{2}-\d{2}$/;
 
 export default async function AnalyticsDashboardPage({
   searchParams,
 }: {
   searchParams: { startDate?: string; endDate?: string };
 }) {
-  // 1. FETCH DASHBOARD CHART DATA
-  const chartData = await getDashboardData();
+  // 1. PARSE CUSTOM DATES FROM URL (only real YYYY-MM-DD values are used)
+  const startDate = DATE_PARAM.test(searchParams.startDate || '') ? (searchParams.startDate as string) : '';
+  const endDate = DATE_PARAM.test(searchParams.endDate || '') ? (searchParams.endDate as string) : '';
 
-  // 2. PARSE CUSTOM DATES FROM URL
-  const startDate = searchParams.startDate || '';
-  const endDate = searchParams.endDate || '';
-
-  // 3. SECURELY INITIALIZE ADMIN CLIENT WITH SERVICE ROLE KEY
+  // 2. SECURELY INITIALIZE ADMIN CLIENT WITH SERVICE ROLE KEY
   const adminSupabase = createAdminClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL as string,
     process.env.SUPABASE_SERVICE_ROLE_KEY as string,
@@ -51,38 +63,59 @@ export default async function AnalyticsDashboardPage({
     }
   );
 
-  // 4. DIRECT QUERY TO TRANSACTIONS TABLE
-  const { data: rawTransactions, error: dbError } = await adminSupabase
-    .from('transactions')
-    .select('*')
-    .order('created_at', { ascending: false });
+  // 3. FETCH EVERYTHING AT ONCE (S-11): chart data, revenue totals counted by the
+  //    database, and only the newest transactions for the table.
+  const hasRange = Boolean(startDate && endDate);
+  const [chartData, summaryRes, txRes] = await Promise.all([
+    getDashboardData(),
+    adminSupabase.rpc('admin_revenue_summary', {
+      p_start: hasRange ? `${startDate}T00:00:00.000Z` : null,
+      p_end: hasRange ? `${endDate}T23:59:59.999Z` : null,
+    }),
+    adminSupabase
+      .from('transactions')
+      .select('id, user_id, amount_usd, amount, credits_added, created_at, email_id')
+      .order('created_at', { ascending: false })
+      .limit(TRANSACTION_ROWS_LIMIT),
+  ])
 
-  if (dbError) {
-    console.error('Supabase DB Fetch Error:', dbError);
+  if (summaryRes.error) {
+    console.error('Revenue summary error:', summaryRes.error);
+  }
+  if (txRes.error) {
+    console.error('Supabase DB Fetch Error:', txRes.error);
   }
 
-  // 5. FETCH AUTH USERS FOR EMAIL LOOKUP (Fixed: using const instead of let)
+  const rawTransactions = (txRes.data as RawTxRecord[] | null) || [];
+
+  // 4. LOOK UP EMAILS ONLY FOR THE ROWS SHOWN THAT HAVE NO EMAIL STORED
+  const missingEmailIds = Array.from(
+    new Set(
+      rawTransactions
+        .filter((tx) => !tx.email_id && tx.user_id)
+        .map((tx) => tx.user_id as string)
+    )
+  );
+
   const userEmailMap = new Map<string, string>();
-  try {
-    const { data: authData, error: authError } = await adminSupabase.auth.admin.listUsers();
-    if (!authError && authData?.users) {
-      authData.users.forEach((u) => {
-        if (u.id && u.email) {
-          userEmailMap.set(u.id, u.email);
-        }
-      });
+  if (missingEmailIds.length > 0) {
+    const { data: profileRows, error: profileError } = await adminSupabase
+      .from('profiles')
+      .select('id, email')
+      .in('id', missingEmailIds);
+
+    if (profileError) {
+      console.error('Profile email lookup error:', profileError);
     }
-  } catch (err) {
-    console.error('Auth User Mapping Error:', err);
+    (profileRows || []).forEach((p: { id: string; email: string | null }) => {
+      if (p.id && p.email) userEmailMap.set(p.id, p.email);
+    });
   }
 
-  // 6. SAFE DATA MAPPING WITH TYPED PARAMETERS (Fixed: using RawTxRecord interface)
-  const processedTransactions: TransactionItem[] = (rawTransactions || []).map((tx: RawTxRecord, index: number) => {
-    // Resolve email address across all possible column names or Auth lookup
+  // 5. SAFE DATA MAPPING WITH TYPED PARAMETERS
+  const processedTransactions: TransactionItem[] = rawTransactions.map((tx: RawTxRecord, index: number) => {
     const resolvedEmail =
       tx.email_id ||
-      tx.email ||
-      tx.user_email ||
       (tx.user_id ? userEmailMap.get(tx.user_id) : null) ||
       'N/A';
 
@@ -100,47 +133,18 @@ export default async function AnalyticsDashboardPage({
     };
   });
 
-  // 7. CALCULATE REVENUE STATS
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
-  const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  // 6. REVENUE STATS (counted in the database)
+  const s = (summaryRes.data as RevenueSummary | null) || null;
+  const n = (v: number | string | null | undefined): number => Number(v) || 0;
 
-  let todayRevenue = 0;
-  let todayCount = 0;
-  let sevenDayRevenue = 0;
-  let sevenDayCount = 0;
-  let allTimeRevenue = 0;
-  let allTimeCount = 0;
-  let customRevenue = 0;
-  let customCount = 0;
-
-  processedTransactions.forEach((tx) => {
-    const amount = tx.amount;
-    const txDate = tx.created_at;
-
-    allTimeRevenue += amount;
-    allTimeCount += 1;
-
-    if (txDate >= startOfToday) {
-      todayRevenue += amount;
-      todayCount += 1;
-    }
-
-    if (txDate >= sevenDaysAgo) {
-      sevenDayRevenue += amount;
-      sevenDayCount += 1;
-    }
-
-    if (startDate && endDate) {
-      const filterStart = new Date(`${startDate}T00:00:00.000Z`).toISOString();
-      const filterEnd = new Date(`${endDate}T23:59:59.999Z`).toISOString();
-
-      if (txDate >= filterStart && txDate <= filterEnd) {
-        customRevenue += amount;
-        customCount += 1;
-      }
-    }
-  });
+  const todayRevenue = n(s?.today_revenue);
+  const todayCount = n(s?.today_count);
+  const sevenDayRevenue = n(s?.seven_revenue);
+  const sevenDayCount = n(s?.seven_count);
+  const allTimeRevenue = n(s?.all_revenue);
+  const allTimeCount = n(s?.all_count);
+  const customRevenue = n(s?.custom_revenue);
+  const customCount = n(s?.custom_count);
 
   return (
     <div className="p-8 md:p-12 animate-in fade-in duration-700 bg-[#f8f9fa] min-h-screen font-sans">
@@ -297,7 +301,9 @@ export default async function AnalyticsDashboardPage({
           <div className="p-6 border-b border-zinc-100 bg-zinc-50/50">
             <h3 className="text-base font-bold text-zinc-900">All Transactions</h3>
             <p className="text-xs font-medium text-zinc-500 mt-0.5">
-              Complete transaction logs showing user purchases and top-ups.
+              {allTimeCount > TRANSACTION_ROWS_LIMIT
+                ? `Showing the latest ${TRANSACTION_ROWS_LIMIT} of ${allTimeCount} transactions. Totals above cover all of them.`
+                : 'Complete transaction logs showing user purchases and top-ups.'}
             </p>
           </div>
 
