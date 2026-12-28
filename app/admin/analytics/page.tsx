@@ -1,8 +1,7 @@
 import React from 'react'
-import { getDashboardData } from './actions'
+import { getAnalyticsPageData } from './actions'
 import DashboardCharts from './components/DashboardCharts'
 import { Activity, DollarSign, Calendar, TrendingUp, BarChart4, Filter } from 'lucide-react'
-import { createClient as createAdminClient } from '@supabase/supabase-js'
 
 export const dynamic = 'force-dynamic'
 
@@ -13,28 +12,6 @@ interface TransactionItem {
   credits_added: number;
   created_at: string;
   user_email: string;
-}
-
-interface RawTxRecord {
-  id?: string;
-  user_id?: string | null;
-  amount_usd?: number | null;
-  amount?: number | null;
-  credits_added?: number | null;
-  created_at?: string | null;
-  email_id?: string | null;
-}
-
-// Shape returned by the database function public.admin_revenue_summary()
-interface RevenueSummary {
-  today_revenue: number | string | null;
-  today_count: number | string | null;
-  seven_revenue: number | string | null;
-  seven_count: number | string | null;
-  all_revenue: number | string | null;
-  all_count: number | string | null;
-  custom_revenue: number | string | null;
-  custom_count: number | string | null;
 }
 
 // S-11: the table shows the newest rows only; the totals above it cover everything.
@@ -51,74 +28,16 @@ export default async function AnalyticsDashboardPage({
   const startDate = DATE_PARAM.test(searchParams.startDate || '') ? (searchParams.startDate as string) : '';
   const endDate = DATE_PARAM.test(searchParams.endDate || '') ? (searchParams.endDate as string) : '';
 
-  // 2. SECURELY INITIALIZE ADMIN CLIENT WITH SERVICE ROLE KEY
-  const adminSupabase = createAdminClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL as string,
-    process.env.SUPABASE_SERVICE_ROLE_KEY as string,
-    {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    }
-  );
+  // 2. ONE call (S-11): chart data, revenue totals counted by the database, and
+  //    the newest transactions with their emails already attached.
+  const { chartData, summary, transactions } = await getAnalyticsPageData(
+    startDate,
+    endDate,
+    TRANSACTION_ROWS_LIMIT
+  )
 
-  // 3. FETCH EVERYTHING AT ONCE (S-11): chart data, revenue totals counted by the
-  //    database, and only the newest transactions for the table.
-  const hasRange = Boolean(startDate && endDate);
-  const [chartData, summaryRes, txRes] = await Promise.all([
-    getDashboardData(),
-    adminSupabase.rpc('admin_revenue_summary', {
-      p_start: hasRange ? `${startDate}T00:00:00.000Z` : null,
-      p_end: hasRange ? `${endDate}T23:59:59.999Z` : null,
-    }),
-    adminSupabase
-      .from('transactions')
-      .select('id, user_id, amount_usd, amount, credits_added, created_at, email_id')
-      .order('created_at', { ascending: false })
-      .limit(TRANSACTION_ROWS_LIMIT),
-  ])
-
-  if (summaryRes.error) {
-    console.error('Revenue summary error:', summaryRes.error);
-  }
-  if (txRes.error) {
-    console.error('Supabase DB Fetch Error:', txRes.error);
-  }
-
-  const rawTransactions = (txRes.data as RawTxRecord[] | null) || [];
-
-  // 4. LOOK UP EMAILS ONLY FOR THE ROWS SHOWN THAT HAVE NO EMAIL STORED
-  const missingEmailIds = Array.from(
-    new Set(
-      rawTransactions
-        .filter((tx) => !tx.email_id && tx.user_id)
-        .map((tx) => tx.user_id as string)
-    )
-  );
-
-  const userEmailMap = new Map<string, string>();
-  if (missingEmailIds.length > 0) {
-    const { data: profileRows, error: profileError } = await adminSupabase
-      .from('profiles')
-      .select('id, email')
-      .in('id', missingEmailIds);
-
-    if (profileError) {
-      console.error('Profile email lookup error:', profileError);
-    }
-    (profileRows || []).forEach((p: { id: string; email: string | null }) => {
-      if (p.id && p.email) userEmailMap.set(p.id, p.email);
-    });
-  }
-
-  // 5. SAFE DATA MAPPING WITH TYPED PARAMETERS
-  const processedTransactions: TransactionItem[] = rawTransactions.map((tx: RawTxRecord, index: number) => {
-    const resolvedEmail =
-      tx.email_id ||
-      (tx.user_id ? userEmailMap.get(tx.user_id) : null) ||
-      'N/A';
-
+  // 3. SAFE DATA MAPPING
+  const processedTransactions: TransactionItem[] = transactions.map((tx, index) => {
     // Resolve dollar amount prioritizing Stripe amount_usd, then amount
     const rawAmount = tx.amount_usd !== undefined && tx.amount_usd !== null ? tx.amount_usd : tx.amount;
     const finalAmount = Number(rawAmount) || 0;
@@ -129,12 +48,12 @@ export default async function AnalyticsDashboardPage({
       amount: finalAmount,
       credits_added: Number(tx.credits_added) || 0,
       created_at: tx.created_at || new Date().toISOString(),
-      user_email: resolvedEmail,
+      user_email: tx.email || 'N/A',
     };
   });
 
-  // 6. REVENUE STATS (counted in the database)
-  const s = (summaryRes.data as RevenueSummary | null) || null;
+  // 4. REVENUE STATS (counted in the database)
+  const s = summary;
   const n = (v: number | string | null | undefined): number => Number(v) || 0;
 
   const todayRevenue = n(s?.today_revenue);
