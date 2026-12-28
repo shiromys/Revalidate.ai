@@ -2,7 +2,7 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
-import { format, subDays } from 'date-fns'
+import { format } from 'date-fns'
 
 // Security Guard
 async function verifyAdmin() {
@@ -53,57 +53,89 @@ export async function getAbuseLogs() {
 
 /**
  * ACTION: Fetch 100% Real, Database-Driven Chart Data (Last 7 Days)
+ * S-11: the database counts per day (admin_daily_counts); no table rows are downloaded.
  */
 export async function getDashboardData() {
   const isAdmin = await verifyAdmin()
   if (!isAdmin) throw new Error("Unauthorized")
 
-  const sevenDaysAgo = subDays(new Date(), 7).toISOString()
+  const { data, error } = await supabaseAdmin.rpc('admin_daily_counts', { p_days: 7 })
+  if (error) throw error
 
-  // 1. Fetch RAW LIVE DATA. Notice we now query 'validation_results' and 'amount_usd'
-  const [profilesRes, transactionsRes, validationsRes] = await Promise.all([
-    supabaseAdmin.from('profiles').select('created_at').gte('created_at', sevenDaysAgo),
-    supabaseAdmin.from('transactions').select('amount_usd, created_at').gte('created_at', sevenDaysAgo),
-    supabaseAdmin.from('validation_results').select('created_at').gte('created_at', sevenDaysAgo)
+  type DailyRow = { day: string; signups: number | string | null; revenue: number | string | null; validations: number | string | null }
+
+  return ((data as DailyRow[] | null) || []).map((row) => {
+    const [y, m, d] = String(row.day).split('-').map(Number)
+    return {
+      date: format(new Date(y, m - 1, d), 'MMM dd'),
+      signups: Number(row.signups) || 0,
+      revenue: Number(row.revenue) || 0,
+      validations: Number(row.validations) || 0
+    }
+  })
+}
+export type AnalyticsRevenueSummary = {
+  today_revenue: number | string | null
+  today_count: number | string | null
+  seven_revenue: number | string | null
+  seven_count: number | string | null
+  all_revenue: number | string | null
+  all_count: number | string | null
+  custom_revenue: number | string | null
+  custom_count: number | string | null
+}
+
+export type AnalyticsTransaction = {
+  id: string
+  user_id: string | null
+  amount_usd: number | null
+  amount: number | string | null
+  credits_added: number | null
+  created_at: string
+  email: string | null
+}
+
+/**
+ * ACTION: Everything the Revenue and Analytics page needs, in ONE database call.
+ * S-11: the admin check runs at the same time as the data call (not before it),
+ * and the data is thrown away if the caller is not an admin.
+ */
+export async function getAnalyticsPageData(startDate: string, endDate: string, rowLimit: number) {
+  const hasRange = Boolean(startDate && endDate)
+
+  const [isAdmin, result] = await Promise.all([
+    verifyAdmin(),
+    supabaseAdmin.rpc('admin_analytics_page', {
+      p_start: hasRange ? `${startDate}T00:00:00.000Z` : null,
+      p_end: hasRange ? `${endDate}T23:59:59.999Z` : null,
+      p_days: 7,
+      p_limit: rowLimit
+    })
   ])
 
-  // 2. Initialize the last 7 days with absolute ZERO
-  const chartData = Array.from({ length: 7 }).map((_, i) => {
-    const d = subDays(new Date(), 6 - i)
+  if (!isAdmin) throw new Error("Unauthorized")
+  if (result.error) throw result.error
+
+  type DailyRow = { day: string; signups: number | string | null; revenue: number | string | null; validations: number | string | null }
+  const data = (result.data || {}) as {
+    summary?: AnalyticsRevenueSummary
+    daily?: DailyRow[]
+    transactions?: AnalyticsTransaction[]
+  }
+
+  const chartData = (data.daily || []).map((row) => {
+    const [y, m, d] = String(row.day).split('-').map(Number)
     return {
-      date: format(d, 'MMM dd'),
-      signups: 0,
-      revenue: 0,
-      validations: 0 
+      date: format(new Date(y, m - 1, d), 'MMM dd'),
+      signups: Number(row.signups) || 0,
+      revenue: Number(row.revenue) || 0,
+      validations: Number(row.validations) || 0
     }
   })
 
-  // 3. Process Real Signups
-  if (profilesRes.data) {
-    profilesRes.data.forEach(profile => {
-      const day = format(new Date(profile.created_at), 'MMM dd')
-      const chartDay = chartData.find(d => d.date === day)
-      if (chartDay) chartDay.signups += 1
-    })
+  return {
+    chartData,
+    summary: data.summary || null,
+    transactions: data.transactions || []
   }
-
-  // 4. Process Real Revenue (Using amount_usd)
-  if (transactionsRes.data) {
-    transactionsRes.data.forEach(tx => {
-      const day = format(new Date(tx.created_at), 'MMM dd')
-      const chartDay = chartData.find(d => d.date === day)
-      if (chartDay) chartDay.revenue += Number(tx.amount_usd || 0)
-    })
-  }
-
-  // 5. Process Real Validations (Counting rows in validation_results)
-  if (validationsRes.data) {
-    validationsRes.data.forEach(val => {
-      const day = format(new Date(val.created_at), 'MMM dd')
-      const chartDay = chartData.find(d => d.date === day)
-      if (chartDay) chartDay.validations += 1
-    })
-  }
-
-  return chartData
 }

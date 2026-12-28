@@ -1,8 +1,7 @@
 import React from 'react'
-import { getDashboardData } from './actions'
+import { getAnalyticsPageData } from './actions'
 import DashboardCharts from './components/DashboardCharts'
 import { Activity, DollarSign, Calendar, TrendingUp, BarChart4, Filter } from 'lucide-react'
-import { createClient as createAdminClient } from '@supabase/supabase-js'
 
 export const dynamic = 'force-dynamic'
 
@@ -15,77 +14,30 @@ interface TransactionItem {
   user_email: string;
 }
 
-interface RawTxRecord {
-  id?: string;
-  user_id?: string | null;
-  amount_usd?: number | null;
-  amount?: number | null;
-  credits_added?: number | null;
-  created_at?: string | null;
-  email_id?: string | null;
-  email?: string | null;
-  user_email?: string | null;
-}
+// S-11: the table shows the newest rows only; the totals above it cover everything.
+const TRANSACTION_ROWS_LIMIT = 200;
+
+const DATE_PARAM = /^\d{4}-\d{2}-\d{2}$/;
 
 export default async function AnalyticsDashboardPage({
   searchParams,
 }: {
   searchParams: { startDate?: string; endDate?: string };
 }) {
-  // 1. FETCH DASHBOARD CHART DATA
-  const chartData = await getDashboardData();
+  // 1. PARSE CUSTOM DATES FROM URL (only real YYYY-MM-DD values are used)
+  const startDate = DATE_PARAM.test(searchParams.startDate || '') ? (searchParams.startDate as string) : '';
+  const endDate = DATE_PARAM.test(searchParams.endDate || '') ? (searchParams.endDate as string) : '';
 
-  // 2. PARSE CUSTOM DATES FROM URL
-  const startDate = searchParams.startDate || '';
-  const endDate = searchParams.endDate || '';
+  // 2. ONE call (S-11): chart data, revenue totals counted by the database, and
+  //    the newest transactions with their emails already attached.
+  const { chartData, summary, transactions } = await getAnalyticsPageData(
+    startDate,
+    endDate,
+    TRANSACTION_ROWS_LIMIT
+  )
 
-  // 3. SECURELY INITIALIZE ADMIN CLIENT WITH SERVICE ROLE KEY
-  const adminSupabase = createAdminClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL as string,
-    process.env.SUPABASE_SERVICE_ROLE_KEY as string,
-    {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    }
-  );
-
-  // 4. DIRECT QUERY TO TRANSACTIONS TABLE
-  const { data: rawTransactions, error: dbError } = await adminSupabase
-    .from('transactions')
-    .select('*')
-    .order('created_at', { ascending: false });
-
-  if (dbError) {
-    console.error('Supabase DB Fetch Error:', dbError);
-  }
-
-  // 5. FETCH AUTH USERS FOR EMAIL LOOKUP (Fixed: using const instead of let)
-  const userEmailMap = new Map<string, string>();
-  try {
-    const { data: authData, error: authError } = await adminSupabase.auth.admin.listUsers();
-    if (!authError && authData?.users) {
-      authData.users.forEach((u) => {
-        if (u.id && u.email) {
-          userEmailMap.set(u.id, u.email);
-        }
-      });
-    }
-  } catch (err) {
-    console.error('Auth User Mapping Error:', err);
-  }
-
-  // 6. SAFE DATA MAPPING WITH TYPED PARAMETERS (Fixed: using RawTxRecord interface)
-  const processedTransactions: TransactionItem[] = (rawTransactions || []).map((tx: RawTxRecord, index: number) => {
-    // Resolve email address across all possible column names or Auth lookup
-    const resolvedEmail =
-      tx.email_id ||
-      tx.email ||
-      tx.user_email ||
-      (tx.user_id ? userEmailMap.get(tx.user_id) : null) ||
-      'N/A';
-
+  // 3. SAFE DATA MAPPING
+  const processedTransactions: TransactionItem[] = transactions.map((tx, index) => {
     // Resolve dollar amount prioritizing Stripe amount_usd, then amount
     const rawAmount = tx.amount_usd !== undefined && tx.amount_usd !== null ? tx.amount_usd : tx.amount;
     const finalAmount = Number(rawAmount) || 0;
@@ -96,51 +48,22 @@ export default async function AnalyticsDashboardPage({
       amount: finalAmount,
       credits_added: Number(tx.credits_added) || 0,
       created_at: tx.created_at || new Date().toISOString(),
-      user_email: resolvedEmail,
+      user_email: tx.email || 'N/A',
     };
   });
 
-  // 7. CALCULATE REVENUE STATS
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
-  const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  // 4. REVENUE STATS (counted in the database)
+  const s = summary;
+  const n = (v: number | string | null | undefined): number => Number(v) || 0;
 
-  let todayRevenue = 0;
-  let todayCount = 0;
-  let sevenDayRevenue = 0;
-  let sevenDayCount = 0;
-  let allTimeRevenue = 0;
-  let allTimeCount = 0;
-  let customRevenue = 0;
-  let customCount = 0;
-
-  processedTransactions.forEach((tx) => {
-    const amount = tx.amount;
-    const txDate = tx.created_at;
-
-    allTimeRevenue += amount;
-    allTimeCount += 1;
-
-    if (txDate >= startOfToday) {
-      todayRevenue += amount;
-      todayCount += 1;
-    }
-
-    if (txDate >= sevenDaysAgo) {
-      sevenDayRevenue += amount;
-      sevenDayCount += 1;
-    }
-
-    if (startDate && endDate) {
-      const filterStart = new Date(`${startDate}T00:00:00.000Z`).toISOString();
-      const filterEnd = new Date(`${endDate}T23:59:59.999Z`).toISOString();
-
-      if (txDate >= filterStart && txDate <= filterEnd) {
-        customRevenue += amount;
-        customCount += 1;
-      }
-    }
-  });
+  const todayRevenue = n(s?.today_revenue);
+  const todayCount = n(s?.today_count);
+  const sevenDayRevenue = n(s?.seven_revenue);
+  const sevenDayCount = n(s?.seven_count);
+  const allTimeRevenue = n(s?.all_revenue);
+  const allTimeCount = n(s?.all_count);
+  const customRevenue = n(s?.custom_revenue);
+  const customCount = n(s?.custom_count);
 
   return (
     <div className="p-8 md:p-12 animate-in fade-in duration-700 bg-[#f8f9fa] min-h-screen font-sans">
@@ -297,7 +220,9 @@ export default async function AnalyticsDashboardPage({
           <div className="p-6 border-b border-zinc-100 bg-zinc-50/50">
             <h3 className="text-base font-bold text-zinc-900">All Transactions</h3>
             <p className="text-xs font-medium text-zinc-500 mt-0.5">
-              Complete transaction logs showing user purchases and top-ups.
+              {allTimeCount > TRANSACTION_ROWS_LIMIT
+                ? `Showing the latest ${TRANSACTION_ROWS_LIMIT} of ${allTimeCount} transactions. Totals above cover all of them.`
+                : 'Complete transaction logs showing user purchases and top-ups.'}
             </p>
           </div>
 
