@@ -77,7 +77,8 @@ const ROLE_PREFIXES = new Set(
 // Settings
 // ---------------------------------------------------------------------------
 const CONCURRENCY = 3; // emails checked at the same time (replaces the old 3 separate workers)
-const IDLE_POLL_MS = 3000; // wait when the queue is empty
+const MIN_IDLE_POLL_MS = 3000; // first wait after the queue turns out to be empty
+const MAX_IDLE_POLL_MS = 30000; // longest wait while the queue stays empty (keeps Upstash usage low)
 const PROGRESS_EVERY = 50; // write jobs.progress_percentage every N emails
 const RESULT_TTL_SECONDS = 86400; // results vanish 24 h after the job finishes
 const COUNTER_TTL_SECONDS = 90000; // same lifetime the app gives job:{id}:pending
@@ -87,6 +88,14 @@ const BASE_ERROR_DELAY_MS = 5000;
 const MAX_ERROR_DELAY_MS = 5 * 60 * 1000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Idle waits double each time the queue is empty (3 s, 6 s, 12 s, 24 s, then 30 s)
+// and start again at 3 s as soon as a task arrives. Every look at the queue is
+// one Upstash command, and the free plan allows 500,000 a month.
+function nextIdleDelay(previous) {
+  if (!previous) return MIN_IDLE_POLL_MS;
+  return Math.min(previous * 2, MAX_IDLE_POLL_MS);
+}
 
 // ---------------------------------------------------------------------------
 // SMTP handshake (unchanged from the previous proof-worker.cjs)
@@ -372,6 +381,7 @@ async function startWorker() {
   let active = 0;
   let stopping = false;
   let consecutiveErrors = 0;
+  let idleDelay = 0;
 
   const shutdown = async () => {
     if (stopping) return;
@@ -384,7 +394,9 @@ async function startWorker() {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  console.log(`🚀 Bulk worker running (up to ${CONCURRENCY} emails at once, idle check every ${IDLE_POLL_MS / 1000}s).`);
+  console.log(
+    `🚀 Bulk worker running (up to ${CONCURRENCY} emails at once, idle check every ${MIN_IDLE_POLL_MS / 1000}s, slowing to ${MAX_IDLE_POLL_MS / 1000}s when the queue stays empty).`
+  );
 
   while (!stopping) {
     try {
@@ -397,10 +409,12 @@ async function startWorker() {
       consecutiveErrors = 0;
 
       if (!task) {
-        await sleep(IDLE_POLL_MS);
+        idleDelay = nextIdleDelay(idleDelay);
+        await sleep(idleDelay);
         continue;
       }
 
+      idleDelay = 0;
       active++;
       processor
         .handleTask(task)
@@ -420,7 +434,16 @@ async function startWorker() {
   }
 }
 
-module.exports = { validateEmail, createProcessor, DISPOSABLE_DOMAINS, ROLE_PREFIXES, PROGRESS_EVERY };
+module.exports = {
+  validateEmail,
+  createProcessor,
+  nextIdleDelay,
+  DISPOSABLE_DOMAINS,
+  ROLE_PREFIXES,
+  PROGRESS_EVERY,
+  MIN_IDLE_POLL_MS,
+  MAX_IDLE_POLL_MS,
+};
 
 if (require.main === module) {
   startWorker();
