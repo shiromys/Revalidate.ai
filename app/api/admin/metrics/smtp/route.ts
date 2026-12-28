@@ -7,88 +7,63 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY as string
 );
 
+// Shape returned by the database function public.admin_metrics_summary()
+interface MetricsSummary {
+  total_accounts: number | string | null;
+  bulk_total: number | string | null;
+  bulk_basic: number | string | null;
+  bulk_full: number | string | null;
+  single_total: number | string | null;
+  single_basic: number | string | null;
+  single_full: number | string | null;
+}
+
+const num = (value: number | string | null | undefined): number => Number(value) || 0;
+
 export async function GET() {
   // S-5: admins only.
   const { response: authResponse } = await requireAdmin();
   if (authResponse) return authResponse;
 
   try {
-    // 1. Fetch Total Accounts
-    const { count: totalAccounts } = await supabase
-      .from('profiles')
-      .select('*', { count: 'exact', head: true });
+    // S-11: the database counts and groups; no table rows are downloaded.
+    const { data, error } = await supabase.rpc('admin_metrics_summary');
 
-    // 2. Fetch Bulk Job Metrics
-    const { data: jobs } = await supabase
-      .from('jobs')
-      .select('email_count, mode');
-
-    let bulkUploadsCount = 0;
-    let bulkBasicCount = 0;
-    let bulkFullCount = 0;
-
-    jobs?.forEach(job => {
-      const count = job.email_count || 0;
-      const mode = job.mode?.toLowerCase() || 'full'; // Default to full deep AI if unspecified
-      
-      bulkUploadsCount += count;
-      if (mode === 'basic') {
-        bulkBasicCount += count;
-      } else {
-        bulkFullCount += count;
-      }
-    });
-
-    // 3. Fetch Single Verifications Metrics
-    const { data: singleLogs, error: singleLogsError } = await supabase
-      .from('single_verifications')
-      .select('mode');
-
-    let singleChecksCount = 0;
-    let singleBasicCount = 0;
-    let singleFullCount = 0;
-
-    if (!singleLogsError && singleLogs) {
-      singleChecksCount = singleLogs.length;
-      
-      singleLogs.forEach(log => {
-        if (log.mode?.toLowerCase() === 'basic') {
-          singleBasicCount++;
-        } else {
-          singleFullCount++;
-        }
-      });
-    } else {
-      // Fallback calculation directly from user profiles if single logs are missing
-      const { data: profiles } = await supabase
-        .from('profiles')
-        .select('monthly_basic_used');
-
-      singleBasicCount = profiles?.reduce((sum, p) => sum + (p.monthly_basic_used || 0), 0) || 0;
-      singleChecksCount = singleBasicCount;
+    if (error || !data) {
+      console.error('Metrics route error:', error);
+      return NextResponse.json({ error: 'Failed to fetch metrics' }, { status: 500 });
     }
 
-    // 4. Calculate Final Aggregated Metrics
+    const m = data as MetricsSummary;
+
+    const bulkUploadsCount = num(m.bulk_total);
+    const bulkBasicCount = num(m.bulk_basic);
+    const bulkFullCount = num(m.bulk_full);
+
+    const singleChecksCount = num(m.single_total);
+    const singleBasicCount = num(m.single_basic);
+    const singleFullCount = num(m.single_full);
+
     const totalValidations = bulkUploadsCount + singleChecksCount;
     const basicChecksCount = bulkBasicCount + singleBasicCount;
     const fullDeepAiCount = bulkFullCount + singleFullCount;
 
     return NextResponse.json({
       // Core Metrics
-      totalAccounts: totalAccounts || 0,
+      totalAccounts: num(m.total_accounts),
       totalValidations: totalValidations,
-      
+
       // Upload Type Split
       bulkUploads: bulkUploadsCount,
       singleChecks: singleChecksCount,
-      
+
       // Engine Mode Split
       basicChecks: basicChecksCount,
       fullDeepAi: fullDeepAiCount,
-      
+
       // Legacy Aliases (preserved for other dashboards like System Health)
       total: totalValidations,
-      success: fullDeepAiCount, 
+      success: fullDeepAiCount,
       failed: 0
     }, {
       headers: { 'Cache-Control': 'no-store, max-age=0' },
