@@ -1,6 +1,8 @@
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { redirect } from 'next/navigation'
+import { headers } from 'next/headers'
+import { VERIFIED_USER_ID_HEADER, VERIFIED_USER_EMAIL_HEADER } from '@/lib/supabase/auth-errors'
 import Link from 'next/link'
 import Image from 'next/image'
 import React, { cache } from 'react'
@@ -8,8 +10,26 @@ import SidebarNav from './sidebarnav' // <-- THIS LINE IS FIXED
 
 // Cache the auth and admin lookup per request cycle
 const getAuthAndAdminStatus = cache(async () => {
-  const supabase = createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  // S-8: the middleware has already verified the user with Supabase and passes the result in
+  // two internal headers (it overwrites any copy a visitor sends). Use that instead of asking
+  // Supabase a second time. If the headers are missing, fall back to the old lookup.
+  let user: { id: string; email?: string } | null = null
+  const requestHeaders = headers()
+  const verifiedId = requestHeaders.get(VERIFIED_USER_ID_HEADER)
+
+  if (verifiedId) {
+    let verifiedEmail = ''
+    try {
+      verifiedEmail = decodeURIComponent(requestHeaders.get(VERIFIED_USER_EMAIL_HEADER) ?? '')
+    } catch {
+      verifiedEmail = ''
+    }
+    user = { id: verifiedId, email: verifiedEmail || undefined }
+  } else {
+    const supabase = createClient()
+    const { data } = await supabase.auth.getUser()
+    user = data.user ? { id: data.user.id, email: data.user.email ?? undefined } : null
+  }
 
   if (!user) {
     return { user: null, isAdmin: false }

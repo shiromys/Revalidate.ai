@@ -7,6 +7,7 @@ import { headers } from 'next/headers'
 import { z } from 'zod'
 import { logUserActivity } from '@/lib/supabase/admin'
 import { verifyTurnstileToken } from '@/lib/turnstile'
+import { SERVICE_UNAVAILABLE_MESSAGE, isServiceUnavailable, logAuthError } from '@/lib/supabase/auth-errors'
 
 /**
  * ZOD SCHEMAS FOR STRICT INPUT SANITIZATION
@@ -85,16 +86,27 @@ export async function signUp(formData: FormData) {
   const supabase = createClient();
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_SITE_URL || 'https://revalidate.ai';
 
-  const { data, error: signUpError } = await supabase.auth.signUp({
-    email,
-    password,
-    options: {
-      emailRedirectTo: `${appUrl}/auth/callback`,
-    },
-  });
+  let data: Awaited<ReturnType<typeof supabase.auth.signUp>>['data'] | null = null;
+  let signUpError: unknown = null;
+  try {
+    const result = await supabase.auth.signUp({
+      email,
+      password,
+      options: {
+        emailRedirectTo: `${appUrl}/auth/callback`,
+      },
+    });
+    data = result.data;
+    signUpError = result.error;
+  } catch (err) {
+    signUpError = err;
+  }
 
   if (signUpError) {
-    console.error("🚨 AUTH ERROR DETAILS:", signUpError);
+    logAuthError("SIGNUP ERROR", signUpError);
+    if (isServiceUnavailable(signUpError)) {
+      return { success: false, error: SERVICE_UNAVAILABLE_MESSAGE };
+    }
     return { success: false, error: "Failed to create account. Please try again." };
   }
 
@@ -120,13 +132,24 @@ export async function login(formData: FormData) {
 
   const supabase = createClient();
 
-  const { data, error } = await supabase.auth.signInWithPassword({ 
-    email: parsedEmail.data, 
-    password 
-  });
+  let data: Awaited<ReturnType<typeof supabase.auth.signInWithPassword>>['data'] | null = null;
+  let error: unknown = null;
+  try {
+    const result = await supabase.auth.signInWithPassword({ 
+      email: parsedEmail.data, 
+      password 
+    });
+    data = result.data;
+    error = result.error;
+  } catch (err) {
+    error = err;
+  }
 
   if (error) {
-    console.error("🚨 LOGIN ERROR:", error.message);
+    logAuthError("LOGIN ERROR", error);
+    if (isServiceUnavailable(error)) {
+      redirect(`/auth/login?error=${encodeURIComponent(SERVICE_UNAVAILABLE_MESSAGE)}`);
+    }
     redirect('/auth/login?error=Invalid email or password.');
   }
 
@@ -155,12 +178,21 @@ export async function forgotPassword(formData: FormData) {
   const supabase = createClient();
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_SITE_URL || 'https://revalidate.ai';
 
-  const { error } = await supabase.auth.resetPasswordForEmail(parsedEmail.data, {
-    redirectTo: `${appUrl}/auth/verify-otp`,
-  });
+  let error: unknown = null;
+  try {
+    const result = await supabase.auth.resetPasswordForEmail(parsedEmail.data, {
+      redirectTo: `${appUrl}/auth/verify-otp`,
+    });
+    error = result.error;
+  } catch (err) {
+    error = err;
+  }
 
   if (error) {
-    console.error("🚨 FORGOT PASSWORD ERROR:", error.message);
+    logAuthError("FORGOT PASSWORD ERROR", error);
+    if (isServiceUnavailable(error)) {
+      redirect(`/auth/forgot-password?error=${encodeURIComponent(SERVICE_UNAVAILABLE_MESSAGE)}`);
+    }
     redirect('/auth/forgot-password?error=If an account exists, a reset link has been sent.');
   }
   
@@ -184,12 +216,21 @@ export async function updatePassword(formData: FormData) {
   }
 
   const supabase = createClient();
-  const { error: updateError } = await supabase.auth.updateUser({
-    password: parsedPassword.data,
-  });
+  let updateError: unknown = null;
+  try {
+    const result = await supabase.auth.updateUser({
+      password: parsedPassword.data,
+    });
+    updateError = result.error;
+  } catch (err) {
+    updateError = err;
+  }
 
   if (updateError) {
-    console.error("🚨 UPDATE PASSWORD ERROR:", updateError.message);
+    logAuthError("UPDATE PASSWORD ERROR", updateError);
+    if (isServiceUnavailable(updateError)) {
+      redirect(`/auth/reset-password?error=${encodeURIComponent(SERVICE_UNAVAILABLE_MESSAGE)}`);
+    }
     redirect('/auth/reset-password?error=Failed to update password. Your session may have expired.');
   }
   
